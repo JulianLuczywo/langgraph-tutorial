@@ -1,3 +1,4 @@
+import pstats
 from dotenv import load_dotenv
 from typing import Annotated, Literal
 from langgraph.graph import StateGraph, START, END
@@ -12,29 +13,131 @@ llm = init_chat_model(
     "anthropic:claude-3-5-sonnet-latest"
 )
 
+# pydantic type
+class MessageClassifier(BaseModel):
+    message_type: Literal["emotional", "logical"] = Field(
+        ...,
+        description="Classify if the message requires an emotional (therapist) or logical response."
+    )
+
 # create state
 class State(TypedDict):
     messages: Annotated[list, add_messages] #type list
+    message_type: str | None
+
+def classify_message(state: State):
+    last_message = state["messages"][-1]
+    classifer_llm = llm.with_structured_output(MessageClassifier)
+
+    result = classifer_llm.invoke([
+        {
+            "role": "system",
+            "content": """Classify the user message as either:
+            - 'emotional': if it asks for emotional support, therapy, deals with feelings, or personal problems
+            - 'logical': if it asks for facts, information, logical analysis, or practical solutions
+            """
+        },
+        {
+            "role": "user",
+            "content": last_message.content
+        }
+    ])
+
+    return {
+        # return updated state
+        "message_type": result.message_type
+    }
+
+
+def router(state: State):
+    message_type = state.get("message_type", "logical")
+    if message_type == "emotional":
+        return {"next": "therapist"}
+    
+    return {"next": "logical"}
+
+def therapist_agent(state: State):
+    last_message = state["messages"][-1]
+
+    messages = [{
+        "role": "system",
+        "content": """
+        You are a compassionate therapist. Focus on the emotional aspects of the user's message.
+        Show empathy, validate their feelings, and help them process their emotions.
+        Ask thoughtful questions to help them explore their feelings more deeply.
+        Avoid giving logical solutions unless explicityly asked.
+        """
+    },
+    {
+        "role": "user",
+        "content": last_message.content
+    }
+    ]
+    reply = llm.invoke(messages)
+    return {"messages": [{"role": "assistant", "content": reply.content}]}
+
+def logical_agent(state: State):
+    last_message = state["messages"][-1]
+
+    messages = [{
+        "role": "system",
+        "content": """
+        You are a purely logical assistant. Focus only on facts and information.
+        Provide clear, concise answers based on logic and evidence.
+        Do not address emotions or provide emotional support.
+        Be direct and straightforward in your responses.
+        """
+    },
+    {
+        "role": "user",
+        "content": last_message.content
+    }
+    ]
+    reply = llm.invoke(messages)
+    return {"messages": [{"role": "assistant", "content": reply.content}]}
 
 # define graph
 graph_builder = StateGraph(State)
 
-# define nodes (modify state or check state)
-def chatbot(state: State):
-    # add to state dictionary
-    return {"messages": [llm.invoke(state["messages"])]}
+graph_builder.add_node("classifier", classify_message)
+graph_builder.add_node("router", router)
+graph_builder.add_node("therapist", therapist_agent)
+graph_builder.add_node("logical", logical_agent)
 
-# add nodes to graph
-graph_builder.add_node("chatbot", chatbot)
+graph_builder.add_edge(START, "classifier")
+graph_builder.add_edge("classifier", "router")
 
-# define edges
-graph_builder.add_edge(START, "chatbot")
-graph_builder.add_edge("chatbot", END)
+# conditional edge
+graph_builder.add_conditional_edges(
+    "router",
+    lambda state: state.get("next"), # function to call value
+    {"therapist": "therapist", "logical": "logical"} # mapping
+)
+
+graph_builder.add_edge("therapist", END)
+graph_builder.add_edge("logical", END)
 
 graph = graph_builder.compile()
 
-# run graph
-user_input = input("Enter a message: ")
-state = graph.invoke({"messages": [{"role": "user", "content": user_input}]})
+def run_chatbot():
+    state = {"messages": [], "message_type": None}
 
-print(state["messages"][-1].content)
+    while True:
+        user_input = input("Message: ")
+
+        if user_input == "exit":
+            print("Bye!")
+            break
+
+        state["messages"] = state.get("messages", []) + [
+            {"role": "user", "content": user_input}
+        ]
+
+        state = graph.invoke(state)
+
+        if state.get("messages") and len(state["messages"]) > 0:
+            last_message = state["messages"][-1]
+            print(f"Assistant: {last_message.content}")
+
+if __name__ == "__main__":
+    run_chatbot()
